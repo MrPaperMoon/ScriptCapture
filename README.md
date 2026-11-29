@@ -4,6 +4,20 @@
 
 У каждого открывается исходный сайт со своим доступом к видео. Расширение передаёт действия в плеере, а сам фильм воспроизводится на сайте у каждого.
 
+## Видео
+
+[![Демо Watch Together. Нажмите, чтобы открыть видео на YouTube](store-assets/marquee-1400x560.png)](https://www.youtube.com/watch?v=qz18cESPmbI)
+
+## Скриншоты
+
+<p>
+  <img src="store-assets/01-watch.png" width="48%" alt="Два участника смотрят один фильм">
+  <img src="store-assets/02-invite.png" width="48%" alt="Создание комнаты и подключение по ссылке">
+  <img src="store-assets/03-share-tab.png" width="48%" alt="Запуск совместного просмотра через Capture on site">
+  <img src="store-assets/04-browse.png" width="48%" alt="Оба участника могут переключать разделы сайта">
+  <img src="store-assets/05-call.png" width="48%" alt="Видеозвонок во время просмотра">
+</p>
+
 ## Как начать
 
 1. Установите расширение в Chrome у обоих участников. Для локальной установки скачайте проект, выполните `npm ci` в его папке и загрузите её через **Загрузить распакованное расширение** на странице `chrome://extensions`. Для `npm ci` нужен Node.js 24.
