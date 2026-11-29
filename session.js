@@ -1,5 +1,5 @@
 import { STUN, decodeSignal, validFrameResource, validPointer, validStructure, webUrl } from './protocol.js'
-import { readSignals, isName, isSessionName, uuid } from './room-protocol.js'
+import { readSignals, isName, isSessionName, roomLink, uuid } from './room-protocol.js'
 
 export class WatchSession {
   constructor({
@@ -97,9 +97,9 @@ export class WatchSession {
     this.status = status
     if (changed) this.onState(phase, status)
   }
-  startStream({ pageId, url }) {
-    this.stream = { pageId, url: webUrl(url) }
-    this.transition('streaming', 'Клики синхронизируются')
+  startStream({ pageId, url, navigationId = pageId, revision = 0 }) {
+    this.stream = { pageId, url: webUrl(url), navigationId, revision }
+    this.transition('streaming', 'Страница синхронизируется')
   }
   endStream(closeReceiver = false) {
     if (!this.stream) return
@@ -279,7 +279,7 @@ export class WatchSession {
           // Simultaneous Capture requests converge on the same stream on both peers.
           if (this.stream && this.stream.pageId <= m.pageId) return
           this.endStream()
-          this.startStream(m)
+          this.startStream({ pageId: m.pageId, url: m.url })
           this.onSite({ ...this.stream, frames: m.frames })
           return
         }
@@ -288,7 +288,15 @@ export class WatchSession {
           this.pauseStream(m.closeReceiver)
           return
         }
-        this.onData(m)
+        if (m.type === 'navigate') {
+          const { revision, navigationId } = this.stream
+          // Both peers can navigate at once. Order concurrent changes by ID.
+          if (m.revision < revision || (m.revision === revision && m.navigationId >= navigationId)) return
+          this.startStream(m)
+          this.onSite({ ...this.stream, reload: m.reload })
+          return
+        }
+        if ((m.navigationId ?? m.pageId) === this.stream.navigationId) this.onData(m)
       } catch (e) {
         this.fail(e.message)
       }
@@ -297,8 +305,16 @@ export class WatchSession {
   validateData(m) {
     if (!uuid(m.pageId)) throw new Error('Некорректный идентификатор сайта')
     if (m.type === 'stop' && (m.closeReceiver === undefined || typeof m.closeReceiver === 'boolean')) return
+    if (m.type === 'site' || m.type === 'navigate') {
+      if (roomLink(webUrl(m.url))) throw new Error('Адрес комнаты нельзя открыть для просмотра')
+    }
+    if (m.type === 'navigate') {
+      if (!uuid(m.navigationId) || !Number.isSafeInteger(m.revision) || m.revision < 1 ||
+          typeof m.reload !== 'boolean') throw new Error('Некорректное обновление страницы')
+      return
+    }
+    if (m.navigationId !== undefined && !uuid(m.navigationId)) throw new Error('Некорректная версия страницы')
     if (m.type === 'site' || m.type === 'structure') {
-      if (m.type === 'site') webUrl(m.url)
       if (!validStructure(m.frames)) throw new Error('Некорректная структура iframe')
       return
     }
@@ -310,7 +326,7 @@ export class WatchSession {
   }
   broadcast(m) {
     if ([...this.peers.values()].some(p => p.channel?.readyState !== 'open' ||
-        (!['stop', 'bye', 'camera'].includes(m.type) && p.channel.bufferedAmount > 65536)))
+        (!['navigate', 'stop', 'bye', 'camera'].includes(m.type) && p.channel.bufferedAmount > 65536)))
       throw new Error('Канал не готов или перегружен')
     const wire = JSON.stringify(m)
     if (new TextEncoder().encode(wire).length > 65536) throw new Error('Сообщение превышает лимит DataChannel')
@@ -321,7 +337,7 @@ export class WatchSession {
       throw new Error('Состояние стриминга изменилось')
     this.validateData(m)
     this.broadcast(m)
-    if (m.type === 'site') this.startStream(m)
+    if (m.type === 'site' || m.type === 'navigate') this.startStream(m)
     if (m.type === 'stop') this.pauseStream(m.closeReceiver)
   }
   finish() {

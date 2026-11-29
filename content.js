@@ -1,11 +1,11 @@
 // Chrome creates a fresh isolated world on each document navigation.
-export function captureDocumentClicks(config, binding, pageId) {
+export function captureDocumentClicks(config, binding, navigationId) {
   if (window !== top && parent !== top) return
-  if (globalThis.scriptCapturePageId === pageId || typeof globalThis[binding] !== 'function') return
+  if (globalThis.scriptCaptureNavigationId === navigationId || typeof globalThis[binding] !== 'function') return
   globalThis.scriptCaptureClicks?.abort()
   const controller = new AbortController()
   globalThis.scriptCaptureClicks = controller
-  globalThis.scriptCapturePageId = pageId
+  globalThis.scriptCaptureNavigationId = navigationId
 
   function pathTo(element) {
     if (!(element instanceof Element)) return null
@@ -43,8 +43,8 @@ export function captureDocumentClicks(config, binding, pageId) {
     args.pointerType = event.pointerType
     args.hasView = event.view === window
     globalThis[binding]?.(JSON.stringify({
-      pageId,
-      document: location.protocol === 'about:' ? location.href : location.origin + location.pathname,
+      navigationId,
+      document: window === top || location.protocol === 'about:' ? location.href : location.origin + location.pathname,
       event: {
         type: 'click',
         path,

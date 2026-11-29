@@ -1,7 +1,7 @@
 import { webUrl, validFrameResource, validPointer } from './protocol.js'
 import { roomLink, signalLine, readSignals, uuid } from './room-protocol.js'
 import { avitoEditor } from './avito-editor.js'
-import { captureFrameId, clickBinding, detachFrames, readStructure, rootContext } from './player-frame.js'
+import { captureFrameId, clickBinding, detachFrames, mainFrame, readStructure, rootContext } from './player-frame.js'
 import {
   attachStreamingTab, bindStreamingTab, clearStreamingTab, getStreamingTab, replayRemotePointer,
 } from './remote-site.js'
@@ -101,14 +101,36 @@ async function disconnectRoom() {
   }
 }
 
-async function suspendStreamingTab(site, tabId = site.tabId) {
-  await chrome.storage.session.set({ streamingTab: { ...site, tabId, attached: false } })
+async function resetStreamingTab(site, changes) {
+  const next = { ...site, ...changes, attached: false }
+  await chrome.storage.session.set({ streamingTab: next })
   await detachFrames(site.tabId)
-  await rtc({ type: 'siteUnavailable', pageId: site.pageId, session: site.session })
+  return next
 }
 
-async function updateStreamingTab(tabId) {
-  const site = await getStreamingTab()
+async function suspendStreamingTab(site, tabId = site.tabId) {
+  await resetStreamingTab(site, { tabId })
+  await rtc({ type: 'siteUnavailable', pageId: site.pageId, navigationId: site.navigationId, session: site.session })
+}
+
+async function publishNavigation(site, url, reload) {
+  try {
+    url = webUrl(url)
+    if (roomLink(url)) throw new Error('Адрес комнаты нельзя открыть для просмотра')
+  } catch (error) {
+    await stopStreaming(site, error.message)
+    return null
+  }
+  const nextNavigationId = crypto.randomUUID()
+  const { pageId, navigationId, session } = site
+  const { state } = await rtc({ type: 'navigateSite', pageId, navigationId, session, nextNavigationId, url, reload })
+  if (state.stream?.navigationId !== nextNavigationId) return null
+  await chrome.storage.session.remove('warning')
+  return resetStreamingTab(site, { url, navigationId: nextNavigationId, redirectedUrl: null, reloadFrom: null })
+}
+
+async function updateStreamingTab(tabId, completedUrl) {
+  let site = await getStreamingTab()
   if (site?.tabId !== tabId) return
   const tab = await chrome.tabs.get(tabId).catch(() => null)
   if (!tab) return
@@ -116,20 +138,53 @@ async function updateStreamingTab(tabId) {
     if (site.attached) await suspendStreamingTab(site)
     return
   }
-  if (tab.url !== site.url) {
-    if (!site.attached && (tab.pendingUrl === site.url || tab.status !== 'complete')) return
-    return stopStreaming(site, 'Вкладка перешла на другой URL. Стриминг приостановлен.')
+  if (!tab.url || tab.pendingUrl || tab.url === site.redirectedUrl) return
+  if (site.following && tab.url !== site.url) {
+    if (tab.status === 'complete' && tab.url === completedUrl) {
+      // A redirect during a mirrored load belongs to that load, not a new shared navigation.
+      await chrome.storage.session.set({
+        streamingTab: { ...site, following: false, redirectedUrl: tab.url },
+        warning: 'Сайт перенаправил вкладку. Перейдите на нужную страницу, чтобы продолжить просмотр.',
+      })
+    }
+    return
   }
-  if (site.attached || tab.status !== 'complete' || tab.pendingUrl) return
   try {
-    await attachStreamingTab(site)
-    await rtc({ type: 'siteReady', pageId: site.pageId, session: site.session })
+    if (tab.url !== site.url) {
+      site = await publishNavigation(site, tab.url, false)
+    } else if (site.attached) {
+      if (tab.status !== 'complete' || completedUrl !== tab.url) return
+      const { loaderId } = await mainFrame(tabId)
+      if (loaderId === site.loaderId) return
+      site = await publishNavigation(site, tab.url, true)
+    }
+    if (!site) return
+    // The main URL is committed even if a subframe is still loading.
+    const frames = await attachStreamingTab(site)
+    if (!frames) return
+    await chrome.storage.session.remove('warning')
+    await rtc({ type: 'siteReady', pageId: site.pageId, navigationId: site.navigationId, session: site.session, frames })
   } catch (error) {
     const current = await chrome.tabs.get(tabId).catch(() => null)
-    if (!current || current.discarded || current.status !== 'complete') return
+    if (!current || current.url !== tab.url || current.discarded || current.pendingUrl || current.status !== 'complete') return
     await stopStreaming(site, 'Не удалось подключить вкладку: ' + error.message)
   }
 }
+
+async function followStreamingPage(site, { url, navigationId }, reload) {
+  const tab = await chrome.tabs.get(site.tabId)
+  const alreadyThere = tab.url === url && !tab.pendingUrl && !tab.discarded
+  await resetStreamingTab(site, {
+    url, navigationId, following: true, redirectedUrl: null,
+    reloadFrom: reload && alreadyThere ? site.loaderId : null,
+  })
+  if (tab.pendingUrl !== url) {
+    if (!alreadyThere) await chrome.tabs.update(site.tabId, { url })
+    else if (reload) await chrome.tabs.reload(site.tabId)
+  }
+  await updateStreamingTab(site.tabId)
+}
+
 async function editor(tabId, operation, text = '') {
   const [result] = await chrome.scripting.executeScript({
     target: { tabId },
@@ -155,10 +210,8 @@ async function shareActivePage() {
     const pageId = crypto.randomUUID()
     const site = await bindStreamingTab({ pageId, url, session: state.session }, tab.id)
     try {
-      await attachStreamingTab(site)
-      const { frames } = await readStructure(await rootContext(tab.id))
-      if ((await chrome.tabs.get(tab.id)).url !== url)
-        throw new Error('Вкладка изменилась во время запуска Capture')
+      const frames = await attachStreamingTab(site)
+      if (!frames) throw new Error('Вкладка изменилась во время запуска Capture')
       await rtc({ type: 'shareSite', pageId, url, frames, session: state.session })
     } catch (error) {
       await clearStreamingTab(pageId)
@@ -175,13 +228,16 @@ async function applyRemoteClick(message) {
     const result = await runSiteOperation(async () => {
       const site = await getStreamingTab()
       if (!site?.attached || site.pageId !== message.pageId || site.session !== message.session ||
+          site.navigationId !== message.navigationId ||
           (attachment && site.attachment !== attachment)) return
       attachment = site.attachment
       try {
         return await replayRemotePointer(site, message)
       } catch (error) {
         const tab = await chrome.tabs.get(site.tabId).catch(() => null)
-        if (tab && !tab.discarded) await stopStreaming(site, 'Воспроизведение остановлено: ' + error.message)
+        if (tab?.url === site.url && !tab.pendingUrl && !tab.discarded) {
+          await stopStreaming(site, 'Воспроизведение остановлено: ' + error.message)
+        }
       }
     })
     if (result !== false) return
@@ -463,22 +519,24 @@ async function handle(m, sender) {
       await runSiteOperation(() => clearStreamingTab(m.pageId, m.closeReceiver === true))
       return {}
     }
-    if (m.type === 'remoteSite' && uuid(m.pageId)) {
-      const url = webUrl(m.url)
-      if (roomLink(url)) throw new Error('Адрес комнаты нельзя открыть для просмотра')
+    if (m.type === 'remoteSite' && uuid(m.pageId) && uuid(m.navigationId)) {
       await runSiteOperation(async () => {
         const { state } = await rtc({ type: 'state' })
-        if (state.session !== m.session || state.stream?.pageId !== m.pageId) return
-        const stream = { pageId: m.pageId, url, session: m.session }
+        if (state.session !== m.session || state.stream?.pageId !== m.pageId ||
+            state.stream.navigationId !== m.navigationId) return
+        const stream = { ...state.stream, session: m.session }
+        const current = await getStreamingTab()
         await chrome.storage.session.remove('warning')
-        let site
         try {
-          site = await bindStreamingTab(stream)
+          if (current?.pageId === m.pageId && current.session === m.session) {
+            if (current.navigationId !== m.navigationId) await followStreamingPage(current, stream, m.reload)
+          } else {
+            const site = await bindStreamingTab(stream)
+            await updateStreamingTab(site.tabId)
+          }
         } catch (error) {
           await stopStreaming(stream, 'Не удалось открыть сайт: ' + error.message)
-          return
         }
-        await updateStreamingTab(site.tabId)
       })
     }
     return {}
@@ -539,9 +597,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     if (room?.tabId === tabId || site?.tabId === tabId) await disconnectRoom()
   }).catch(console.warn)
 })
-chrome.tabs.onUpdated.addListener((tabId, change) => {
+chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
   if (!change.status && !change.url && change.discarded === undefined) return
-  void runSiteOperation(() => updateStreamingTab(tabId)).catch(console.warn)
+  const completedUrl = change.status === 'complete' ? tab.url : undefined
+  void runSiteOperation(() => updateStreamingTab(tabId, completedUrl)).catch(console.warn)
 })
 chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
   void runSiteOperation(async () => {
@@ -575,14 +634,18 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   forwardingClicks = forwardingClicks.then(async () => {
     const capture = await getStreamingTab()
     if (!capture?.attached || source.tabId !== capture.tabId) return
-    const { pageId, event, document } = JSON.parse(params.payload)
-    if (pageId !== capture.pageId || event?.type !== 'click' || !validPointer(event)) return
-    if ((await chrome.tabs.get(capture.tabId)).url !== capture.url) return
+    const { navigationId, event, document } = JSON.parse(params.payload)
+    if (navigationId !== capture.navigationId || event?.type !== 'click' || !validPointer(event)) return
+    const tab = await chrome.tabs.get(capture.tabId)
+    if (tab.url !== capture.url || tab.pendingUrl) return
     const root = await rootContext(capture.tabId)
+    if (root.loaderId !== capture.loaderId) return
+    if (frameId === root.frameId && document !== capture.url) return
     const { frames, selected } = await readStructure(root, frameId)
     if (frameId !== root.frameId && (selected === null || !validFrameResource(document))) return
     await rtc({
-      type: 'captureClick', session: capture.session, pageId, frames, frame: selected, document, event,
+      type: 'captureClick', session: capture.session, pageId: capture.pageId, navigationId,
+      frames, frame: selected, document, event,
     })
   }).catch(console.warn)
 })

@@ -1,5 +1,5 @@
 import { pointerConfig } from './protocol.js'
-import { attachFrames, detachFrames, resolveFrame, rootContext } from './player-frame.js'
+import { attachFrames, detachFrames, readStructure, resolveFrame, rootContext } from './player-frame.js'
 
 export const getStreamingTab = async () => (await chrome.storage.session.get('streamingTab')).streamingTab
 
@@ -10,27 +10,48 @@ export async function clearStreamingTab(pageId, closeReceiver = false) {
   await detachFrames(site.tabId)
   if (closeReceiver && site.receiver) {
     const tab = await chrome.tabs.get(site.tabId).catch(() => null)
-    if (tab?.url === site.url && (!tab.pendingUrl || tab.pendingUrl === site.url)) {
+    if ((tab?.pendingUrl || tab?.url) === site.url) {
       await chrome.tabs.remove(site.tabId)
     }
   }
 }
 
-export async function bindStreamingTab({ pageId, url, session }, tabId) {
+export async function bindStreamingTab({ pageId, url, session, navigationId = pageId }, tabId) {
   await clearStreamingTab()
   const receiver = tabId === undefined
   if (receiver) {
     const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
     tabId = active?.url === url ? active.id : (await chrome.tabs.create({ url })).id
   }
-  const site = { tabId, pageId, url, session, receiver }
+  const site = { tabId, pageId, url, session, navigationId, receiver, following: receiver }
   await chrome.storage.session.set({ streamingTab: site })
   return site
 }
 
 export async function attachStreamingTab(site) {
-  await attachFrames(site.tabId, site.pageId)
-  await chrome.storage.session.set({ streamingTab: { ...site, attachment: crypto.randomUUID(), attached: true } })
+  const { tabId, navigationId } = site
+  await attachFrames(tabId, navigationId)
+  try {
+    const root = await rootContext(tabId)
+    if (root.unreachableUrl) throw new Error('Chrome не смог загрузить страницу')
+    const { frames } = await readStructure(root)
+    const tab = await chrome.tabs.get(tabId)
+    const waitingForReload = site.reloadFrom && root.loaderId === site.reloadFrom
+    if (tab.url !== site.url || tab.pendingUrl || tab.discarded || waitingForReload) {
+      await detachFrames(tabId)
+      return null
+    }
+    await chrome.storage.session.set({
+      streamingTab: {
+        ...site, attachment: crypto.randomUUID(), attached: true,
+        loaderId: root.loaderId, following: false, redirectedUrl: null, reloadFrom: null,
+      },
+    })
+    return frames
+  } catch (error) {
+    await detachFrames(tabId)
+    throw error
+  }
 }
 
 // Executed in the receiving document's isolated world.
@@ -78,9 +99,11 @@ function dispatchPointer(url, main, config, pointer) {
 }
 
 export async function replayRemotePointer(site, { event, frame, document }) {
-  if ((await chrome.tabs.get(site.tabId)).url !== site.url) return false
+  const tab = await chrome.tabs.get(site.tabId)
+  if (tab.url !== site.url || tab.pendingUrl) return false
   try {
     const root = await rootContext(site.tabId)
+    if (root.loaderId !== site.loaderId) return false
     const context = frame ? await resolveFrame(root, frame) : root
     if (!context) return false
     const { result } = await chrome.debugger.sendCommand(context.target, 'Runtime.callFunctionOn', {
@@ -95,7 +118,7 @@ export async function replayRemotePointer(site, { event, frame, document }) {
     })
     return result?.value === true
   } catch (error) {
-    if (/context|session.*not found|frame.*not found|inspected target navigated|target closed|debugger is not attached/i.test(error.message)) {
+    if (/context|session.*not found|frame.*not found|inspected target navigated|target closed|debugger is not attached|detached while handling/i.test(error.message)) {
       return false
     }
     throw error

@@ -133,7 +133,7 @@ function render({ state, streamingTab, warning, room, roomNote, name }) {
   get('roomNote').textContent = streaming ? '' : roomNote || ''
   let hint = 'Смотрите видео вместе и управляйте просмотром с любого устройства.'
   if (streaming) {
-    hint = streamingTab?.attached && streamingTab.pageId === state.stream.pageId
+    hint = streamingTab?.attached && streamingTab.navigationId === state.stream.navigationId
       ? 'Оба участника могут управлять страницей. ' + state.stream.url
       : 'Ждём загрузки страницы…'
   }
