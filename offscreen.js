@@ -27,6 +27,7 @@ async function replayPending(site) {
     const click = site.events.shift()
     await notify('remotePointer', {
       pageId: site.pageId,
+      navigationId: site.navigationId,
       session: site.session,
       ...click,
     })
@@ -34,11 +35,25 @@ async function replayPending(site) {
   site.replaying = false
 }
 
+function trackSite({ pageId, navigationId, frames = [] }, ready = false) {
+  sentStructure = null
+  receivedSite = { pageId, navigationId, session: session.session, frames, ready, events: [] }
+}
+
+function isCurrentSite({ session: id, pageId, navigationId }) {
+  return Boolean(receivedSite && receivedSite.pageId === pageId &&
+    receivedSite.navigationId === navigationId && receivedSite.session === id)
+}
+
+function sendStructure({ pageId, navigationId, frames }) {
+  const fingerprint = JSON.stringify(frames)
+  if (fingerprint === sentStructure) return
+  session.send({ type: 'structure', pageId, navigationId, frames })
+  sentStructure = fingerprint
+}
+
 const session = new WatchSession({
   onMedia: updateMedia,
-  onState: () => {
-    sentStructure = null
-  },
   onClose: (id, hadAnswer) => {
     receivedSite = null
     void notify('closed', { session: id, hadAnswer })
@@ -47,10 +62,9 @@ const session = new WatchSession({
     receivedSite = null
     void notify('streamStopped', { session: sessionId, pageId, closeReceiver })
   },
-  onSite: ({ pageId, url, frames }) => {
-    sentStructure = null
-    receivedSite = { pageId, session: session.session, frames, events: [] }
-    void notify('remoteSite', { session: session.session, pageId, url })
+  onSite: ({ pageId, navigationId, frames, reload }) => {
+    trackSite({ pageId, navigationId, frames })
+    void notify('remoteSite', { session: session.session, pageId, navigationId, reload })
   },
   onData: (message) => {
     const site = receivedSite
@@ -113,34 +127,40 @@ async function command(message) {
       }
       break
     case 'captureClick': {
-      if (message.session !== session.session || message.pageId !== session.stream?.pageId) break
-      const { pageId, frames, frame, document, event } = message
-      const fingerprint = JSON.stringify(frames)
-      if (fingerprint !== sentStructure) {
-        session.send({ type: 'structure', pageId, frames })
-        sentStructure = fingerprint
-      }
-      session.send({ type: 'pointer', pageId, frame, document, event })
+      if (!isCurrentSite(message) || !receivedSite.ready) break
+      const { pageId, navigationId, frame, document, event } = message
+      sendStructure(message)
+      session.send({ type: 'pointer', pageId, navigationId, frame, document, event })
       break
     }
     case 'shareSite':
       if (message.session !== session.session) throw new Error('Соединение изменилось')
       session.send({ type: 'site', pageId: message.pageId, url: message.url, frames: message.frames })
+      trackSite(session.stream, true)
       sentStructure = JSON.stringify(message.frames)
-      receivedSite = { pageId: message.pageId, session: session.session, ready: true, frames: [], events: [] }
       break
+    case 'navigateSite': {
+      if (!isCurrentSite(message)) break
+      const { pageId, url, nextNavigationId, reload } = message
+      session.send({
+        type: 'navigate', pageId, url, navigationId: nextNavigationId, revision: session.stream.revision + 1, reload,
+      })
+      trackSite(session.stream)
+      break
+    }
     case 'siteUnavailable':
-      if (receivedSite?.pageId !== message.pageId || receivedSite.session !== message.session) break
+      if (!isCurrentSite(message)) break
       receivedSite.suspended = true
       receivedSite.ready = false
       receivedSite.events.length = 0
       sentStructure = null
       break
     case 'siteReady':
-      if (receivedSite?.pageId !== message.pageId || receivedSite.session !== message.session) break
+      if (!isCurrentSite(message)) break
       receivedSite.suspended = false
       receivedSite.ready = true
       void replayPending(receivedSite)
+      sendStructure(message)
       break
     case 'stopStreaming':
       if (message.session === session.session && message.pageId === session.stream?.pageId) {

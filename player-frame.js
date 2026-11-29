@@ -13,7 +13,7 @@ async function configureCapture(tab, target) {
     const install = async () => {
       await send(target, 'Runtime.enable')
       await send(target, 'Runtime.addBinding', { name: clickBinding, executionContextName: worldName })
-      const args = JSON.stringify([pointerConfig, clickBinding, tab.pageId])
+      const args = JSON.stringify([pointerConfig, clickBinding, tab.navigationId])
       await send(target, 'Page.addScriptToEvaluateOnNewDocument', {
         worldName, runImmediately: true, source: '(' + captureDocumentClicks.toString() + ')(...' + args + ')',
       })
@@ -31,7 +31,7 @@ async function installInContext(tab, target, contextId) {
   await send(target, 'Runtime.callFunctionOn', {
     executionContextId: contextId,
     functionDeclaration: captureDocumentClicks.toString(),
-    arguments: [{ value: pointerConfig }, { value: clickBinding }, { value: tab.pageId }],
+    arguments: [{ value: pointerConfig }, { value: clickBinding }, { value: tab.navigationId }],
   })
 }
 
@@ -42,7 +42,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (method === 'Target.attachedToTarget' && !source.sessionId && params.targetInfo.type === 'iframe') {
     const { sessionId, targetInfo } = params
     tab.children.set(targetInfo.targetId, sessionId)
-    if (tab.pageId) {
+    if (tab.navigationId) {
       void configureCapture(tab, { tabId: source.tabId, sessionId }).catch(console.warn)
     }
   }
@@ -58,7 +58,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     tab.contexts.get(session).set(params.context.id, params.context.auxData?.frameId)
     // A cross-origin frame can acquire its isolated world while its renderer is changing.
     // Run the idempotent installer after the binding has arrived in that world.
-    if (tab.pageId) void installInContext(tab, source, params.context.id).catch(() => {})
+    if (tab.navigationId) void installInContext(tab, source, params.context.id).catch(() => {})
   }
   if (method === 'Runtime.executionContextDestroyed') {
     tab.contexts.get(session)?.delete(params.executionContextId)
@@ -70,18 +70,18 @@ export function captureFrameId(source, contextId) {
   return tabs.get(source.tabId)?.contexts.get(source.sessionId ?? '')?.get(contextId)
 }
 
-export async function attachFrames(tabId, pageId) {
+export async function attachFrames(tabId, navigationId) {
   const target = { tabId }
   await chrome.debugger.attach(target, '1.3')
-  const tab = { pageId, children: new Map(), contexts: new Map(), scripts: new Map() }
+  const tab = { navigationId, children: new Map(), contexts: new Map(), scripts: new Map() }
   tabs.set(tabId, tab)
   try {
-    if (pageId) await configureCapture(tab, target)
+    if (navigationId) await configureCapture(tab, target)
     // Only the root session auto-attaches. The listeners also guard against deeper documents.
     await send(target, 'Target.setAutoAttach', {
       autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: 'iframe' }],
     })
-    if (pageId) {
+    if (navigationId) {
       await Promise.allSettled([...tab.children.values()].map(sessionId =>
         configureCapture(tab, { tabId, sessionId }),
       ))
@@ -98,14 +98,18 @@ export async function detachFrames(tabId) {
 }
 chrome.debugger.onDetach.addListener(({ tabId }) => tabs.delete(tabId))
 
+export async function mainFrame(tabId) {
+  const { frameTree } = await send({ tabId }, 'Page.getFrameTree')
+  return frameTree.frame
+}
+
 export async function rootContext(tabId) {
   const target = { tabId }
-  const { frameTree } = await send(target, 'Page.getFrameTree')
-  const frameId = frameTree.frame.id
+  const { id: frameId, loaderId, unreachableUrl } = await mainFrame(tabId)
   const { executionContextId: contextId } = await send(target, 'Page.createIsolatedWorld', {
     frameId, worldName: 'ScriptCaptureFrames',
   })
-  return { target, contextId, frameId }
+  return { target, contextId, frameId, loaderId, unreachableUrl }
 }
 
 function collectFrames(owner, skip, maxDepth) {
