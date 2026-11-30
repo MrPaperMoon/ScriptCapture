@@ -1,6 +1,19 @@
 import { STUN, decodeSignal, validFrameResource, validPointer, validStructure, webUrl } from './protocol.js'
 import { readSignals, isName, isSessionName, roomLink, uuid } from './room-protocol.js'
 
+const mediaKinds = { audio: 'audio', video: 'video', castVideo: 'video', castAudio: 'audio' }
+
+function mediaSlots(pc) {
+  const slots = {}
+  for (const transceiver of pc.getTransceivers()) {
+    const { kind } = transceiver.receiver.track
+    // The first audio and video sections carry the call. The second pair carries Web-cast.
+    const slot = slots[kind] ? (kind === 'video' ? 'castVideo' : 'castAudio') : kind
+    slots[slot] = transceiver
+  }
+  return slots
+}
+
 export class WatchSession {
   constructor({
     onState = () => {},
@@ -9,6 +22,7 @@ export class WatchSession {
     onSite = () => {},
     onStop = () => {},
     onMedia = () => {},
+    onCast = () => {},
   } = {}) {
     this.onSite = onSite
     this.onStop = onStop
@@ -16,6 +30,7 @@ export class WatchSession {
     this.onClose = onClose
     this.onData = onData
     this.onMedia = onMedia
+    this.onCast = onCast
     this.localMedia = {}
     this.peers = new Map()
     this.seen = new Set()
@@ -33,7 +48,7 @@ export class WatchSession {
     return this.peers.values().next().value
   }
   mediaSender(peer, kind) {
-    return peer?.pc.getTransceivers().find(item => item.receiver.track.kind === kind)
+    return peer?.pc ? mediaSlots(peer.pc)[kind] : undefined
   }
   canSendMedia(kind) {
     const direction = this.mediaSender(this.peerConnection, kind)?.currentDirection
@@ -75,6 +90,65 @@ export class WatchSession {
       console.warn(error)
     }
   }
+  get castAvailable() {
+    return this.canSendMedia('castVideo') && this.canSendMedia('castAudio')
+  }
+  async startCast(id, media, request) {
+    const { peer } = request
+    const [video] = media.getVideoTracks()
+    const [audio] = media.getAudioTracks()
+    const tracks = { castVideo: video, castAudio: audio }
+    try {
+      if (request.cancelled || peer !== this.peerConnection || this.phase !== 'stable' || !this.castAvailable ||
+          video?.readyState !== 'live')
+        throw new Error('Состояние трансляции изменилось')
+      for (const [kind, track] of Object.entries(tracks)) {
+        if (track) await this.mediaSender(peer, kind).sender.replaceTrack(track)
+      }
+      if (request.cancelled || peer !== this.peerConnection || this.phase !== 'stable' || video.readyState !== 'live')
+        throw new Error('Не удалось начать трансляцию')
+      this.broadcast({ type: 'cast', castId: id })
+    } catch (error) {
+      this.releaseCastTracks(tracks, peer)
+      throw error
+    }
+    this.cast = { id, local: true, tracks }
+    video.addEventListener('ended', () => this.stopCast(id), { once: true })
+    this.transition('streaming', 'Вы показываете экран')
+    this.onCast()
+  }
+  releaseCastTracks(tracks, peer) {
+    for (const [kind, track] of Object.entries(tracks)) {
+      if (!track) continue
+      track.stop()
+      const sender = this.mediaSender(peer, kind)?.sender
+      if (sender?.track === track) void sender.replaceTrack(null).catch(console.warn)
+    }
+  }
+  endCast() {
+    const cast = this.cast
+    if (!cast) return
+    this.cast = null
+    if (cast.tracks) this.releaseCastTracks(cast.tracks, this.peerConnection)
+    this.onCast()
+  }
+  stopCast(id, notifyPeer = true) {
+    if (this.cast?.id !== id) return
+    if (notifyPeer) {
+      try {
+        this.broadcast({ type: 'castStop', castId: id })
+      } catch (error) {
+        console.warn(error)
+      }
+    }
+    this.endCast()
+    this.transition('stable', 'Web-cast завершён')
+  }
+  acceptsPresentation(id) {
+    const current = this.stream?.pageId ?? this.cast?.id
+    // Concurrent Capture and Web-cast requests converge on the same presentation.
+    return !current || id < current
+  }
   state() {
     return {
       id: this.id,
@@ -82,6 +156,8 @@ export class WatchSession {
       phase: this.phase,
       status: this.status,
       stream: this.stream ?? null,
+      cast: this.cast ? { id: this.cast.id, local: this.cast.local } : null,
+      castAvailable: this.castAvailable,
       peers: this.peers.size,
       connected: [...this.peers.values()].filter((p) => p.channel?.readyState === 'open').length,
       media: {
@@ -111,7 +187,7 @@ export class WatchSession {
     this.endStream(closeReceiver)
     this.transition('stable', 'Стриминг приостановлен')
   }
-  async start({ session, name, host, hostId, turn }) {
+  async start({ session, name, host, hostId, turn, cast }) {
     if (!isSessionName(session) || ![name, host].every(isName)) {
       throw new Error('Некорректная комната')
     }
@@ -122,6 +198,7 @@ export class WatchSession {
     this.session = session
     this.host = host
     this.hostId = hostId
+    this.hostSupportsCast = cast === true
     this.partner = host === name ? null : host
     this.generation = 0
     this.rtcConfig = turn ? { iceServers: [...STUN.iceServers, turn] } : STUN
@@ -135,8 +212,12 @@ export class WatchSession {
   }
   async offer(partner) {
     const peer = this.peer(partner, true)
-    for (const kind of ['audio', 'video']) {
-      const { sender } = peer.pc.addTransceiver(kind)
+    const castStream = this.hostSupportsCast ? new MediaStream() : null
+    for (const [kind, mediaKind] of Object.entries(mediaKinds)) {
+      if (!castStream && kind !== mediaKind) continue
+      const { sender } = peer.pc.addTransceiver(mediaKind, {
+        streams: kind === mediaKind ? [] : [castStream],
+      })
       if (this.localMedia[kind]) await sender.replaceTrack(this.localMedia[kind])
     }
     await peer.pc.setLocalDescription(await peer.pc.createOffer())
@@ -179,6 +260,7 @@ export class WatchSession {
     }
     this.releasePeer(id)
     this.endStream()
+    this.endCast()
     this.transition('reconnecting', 'Восстанавливаем соединение через комнату Avito…')
     clearTimeout(this.timer)
     this.timer = setTimeout(() => this.connectionFailed('Участник не ответил при восстановлении соединения'), 180000)
@@ -194,9 +276,11 @@ export class WatchSession {
     const pc = new RTCPeerConnection(this.rtcConfig),
       p = { pc, candidates: [], localCandidates: [], channel: null, remoteMedia: {} }
     this.peers.set(id, p)
-    pc.ontrack = ({ track }) => {
+    pc.ontrack = ({ track, transceiver }) => {
       if (this.peers.get(id) !== p) return
-      p.remoteMedia[track.kind] = track
+      const slot = Object.entries(mediaSlots(pc)).find(([, item]) => item === transceiver)?.[0]
+      if (!slot) return
+      p.remoteMedia[slot] = track
       this.onMedia()
     }
     p.timer = setTimeout(() => {
@@ -274,11 +358,24 @@ export class WatchSession {
           this.onMedia()
           return
         }
+        if (m.type === 'cast' || m.type === 'castStop') {
+          if (!uuid(m.castId)) throw new Error('Некорректный идентификатор Web-cast')
+          if (m.type === 'castStop') {
+            this.stopCast(m.castId, false)
+          } else if (this.castAvailable && this.acceptsPresentation(m.castId)) {
+            this.endStream(true)
+            this.endCast()
+            this.cast = { id: m.castId, local: false }
+            this.transition('streaming', 'Собеседник показывает экран')
+            this.onCast()
+          }
+          return
+        }
         this.validateData(m)
         if (m.type === 'site') {
-          // Simultaneous Capture requests converge on the same stream on both peers.
-          if (this.stream && this.stream.pageId <= m.pageId) return
+          if (!this.acceptsPresentation(m.pageId)) return
           this.endStream()
+          this.endCast()
           this.startStream({ pageId: m.pageId, url: m.url })
           this.onSite({ ...this.stream, frames: m.frames })
           return
@@ -326,7 +423,7 @@ export class WatchSession {
   }
   broadcast(m) {
     if ([...this.peers.values()].some(p => p.channel?.readyState !== 'open' ||
-        (!['navigate', 'stop', 'bye', 'camera'].includes(m.type) && p.channel.bufferedAmount > 65536)))
+        (!['navigate', 'stop', 'bye', 'camera', 'castStop'].includes(m.type) && p.channel.bufferedAmount > 65536)))
       throw new Error('Канал не готов или перегружен')
     const wire = JSON.stringify(m)
     if (new TextEncoder().encode(wire).length > 65536) throw new Error('Сообщение превышает лимит DataChannel')
@@ -378,6 +475,7 @@ export class WatchSession {
       ) {
         this.releasePeer(m.from)
         this.endStream()
+        this.endCast()
         this.generation = generation
         this.transition('reconnecting', 'Восстанавливаем соединение через комнату Avito…')
         clearTimeout(this.timer)
@@ -397,10 +495,12 @@ export class WatchSession {
         p ??= this.peer(m.from, false)
         await p.pc.setRemoteDescription(decodeSignal(JSON.stringify({ v: 1, ...m.description })))
         if (this.peers.get(m.from) !== p) return
-        for (const transceiver of p.pc.getTransceivers()) {
-          if (transceiver.stopped || !['audio', 'video'].includes(transceiver.receiver.track.kind)) continue
+        const castStream = new MediaStream()
+        for (const [kind, transceiver] of Object.entries(mediaSlots(p.pc))) {
+          if (transceiver.stopped) continue
           transceiver.direction = 'sendrecv'
-          const track = this.localMedia[transceiver.receiver.track.kind]
+          if (kind !== transceiver.receiver.track.kind) transceiver.sender.setStreams(castStream)
+          const track = this.localMedia[kind]
           if (track) await transceiver.sender.replaceTrack(track)
         }
         this.partner = m.from
@@ -472,6 +572,7 @@ export class WatchSession {
     this.localMedia = {}
     for (const id of this.peers.keys()) this.releasePeer(id)
     this.endStream()
+    this.endCast()
     this.transition(phase, reason)
     this.outbox = []
     this.seen.clear()

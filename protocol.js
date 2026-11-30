@@ -83,8 +83,9 @@ export function decodeSignal(text) {
   )
     throw new Error('Неверный код подключения')
   const media = [...value.sdp.matchAll(/^m=(\S+) /gm)].map(match => match[1])
-  if (!media.includes('application') || new Set(media).size !== media.length ||
+  if (media.filter(kind => kind === 'application').length !== 1 ||
+      ['audio', 'video'].some(kind => media.filter(item => item === kind).length > 2) ||
       media.some(kind => !['application', 'audio', 'video'].includes(kind)))
-    throw new Error('Ожидаются DataChannel и до одной дорожки аудио и видео')
+    throw new Error('Ожидаются DataChannel и до двух дорожек каждого медиатипа')
   return { type: value.type, sdp: value.sdp }
 }

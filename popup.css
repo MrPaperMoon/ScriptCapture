@@ -1,4 +1,8 @@
 :root {
+  --accent: #a5ebc8;
+  --accent-ink: #132c22;
+  --accent-surface: #243a35;
+  --accent-selected: #32554a;
   color-scheme: dark;
   font-family: system-ui, sans-serif;
   background: #11151e;
@@ -21,7 +25,7 @@ header {
 .logo {
   display: grid;
   place-items: center;
-  background: #a5ebc8;
+  background: var(--accent-surface);
   border-radius: 12px;
   width: 44px;
   height: 44px;
@@ -67,11 +71,12 @@ input {
 }
 button {
   width: 100%;
-  background: #a5ebc8;
-  color: #132c22;
-  border: 0;
+  min-height: 40px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  border: 1px solid transparent;
   border-radius: 8px;
-  padding: 11px;
+  padding: 7px 11px;
   margin-top: 9px;
   font-weight: 650;
   cursor: pointer;
@@ -81,15 +86,40 @@ button:hover {
 }
 button:disabled {
   opacity: 0.45;
-  cursor: wait;
+  cursor: default;
+}
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
 }
 .secondary {
-  background: #293448;
-  color: #dce5f5;
+  background: var(--accent-surface);
+  color: var(--accent);
 }
-#pause {
-  background: #454950;
-  color: #f0f1f3;
+.outline {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: transparent;
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.outline:hover {
+  background: var(--accent-surface);
+}
+.button-icon {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  background: var(--accent);
+  mask: var(--icon) center / contain no-repeat;
+}
+.display-icon {
+  --icon: url("icons/smart-display.svg");
+}
+.cast-icon {
+  --icon: url("icons/cast_connected.svg");
 }
 .call-controls,
 .call-inputs {
@@ -108,10 +138,12 @@ button:disabled {
   margin: 0;
   padding: 0;
   place-items: center;
-  background: #293448;
+  background: var(--accent-surface);
+  color: var(--accent);
 }
 .call-controls button[aria-pressed="true"] {
-  box-shadow: inset 0 0 0 1px #a5ebc8;
+  background: var(--accent-selected);
+  border-color: var(--accent);
 }
 #call-video {
   position: relative;
@@ -150,7 +182,7 @@ p {
   overflow-wrap: anywhere;
 }
 #status {
-  color: #a5ebc8;
+  color: var(--accent);
 }
 #error {
   color: #ffb0a9;

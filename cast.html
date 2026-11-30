@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>Watch Together · Web-cast</title>
+  <link rel="stylesheet" href="cast.css">
+</head>
+<body>
+  <iframe id="player" title="Трансляция экрана" sandbox="allow-same-origin" allow="autoplay; fullscreen"
+    srcdoc='<!doctype html>
+      <html lang="ru">
+      <head><meta charset="utf-8"><link rel="stylesheet" href="cast.css"></head>
+      <body><video autoplay controls playsinline aria-label="Трансляция экрана"></video></body>
+      </html>'></iframe>
+  <p id="status" role="status">Подключаем трансляцию…</p>
+  <script type="module" src="cast.js"></script>
+</body>
+</html>

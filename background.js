@@ -6,6 +6,7 @@ import {
   attachStreamingTab, bindStreamingTab, clearStreamingTab, getStreamingTab, replayRemotePointer,
 } from './remote-site.js'
 import { newName, newSessionName } from './identity.js'
+import { castViewerPath } from './media-preview.js'
 
 const identity = chrome.storage.session.get('displayName').then(async ({ displayName }) => {
   if (displayName) return displayName
@@ -21,8 +22,8 @@ async function rtc(message) {
     creating ??= chrome.offscreen
       .createDocument({
         url: 'offscreen.html',
-        reasons: ['WEB_RTC', 'USER_MEDIA', 'AUDIO_PLAYBACK'],
-        justification: 'Keep the WebRTC session, microphone, camera and call audio active outside the popup',
+        reasons: ['WEB_RTC', 'USER_MEDIA', 'DISPLAY_MEDIA', 'AUDIO_PLAYBACK'],
+        justification: 'Keep WebRTC, the call and screen sharing active outside the popup',
       })
       .finally(() => {
         creating = null
@@ -34,6 +35,8 @@ async function rtc(message) {
   return result
 }
 const getRoom = async () => (await chrome.storage.session.get('room')).room
+const getCastTab = async () => (await chrome.storage.session.get('castTab')).castTab
+const castViewerUrl = id => chrome.runtime.getURL(castViewerPath(id))
 const mediaPermissionUrl = chrome.runtime.getURL('media-permission.html')
 let siteOperations = Promise.resolve()
 
@@ -87,6 +90,38 @@ async function stopStreaming({ pageId, session }, warning, closeReceiver = false
   }
 }
 
+async function clearCastTab(view, closeTab = true) {
+  if (!view) return
+  await chrome.storage.session.remove('castTab')
+  if (!closeTab) return
+  const tab = await chrome.tabs.get(view.tabId).catch(() => null)
+  if ((tab?.pendingUrl || tab?.url) === castViewerUrl(view.id)) {
+    await chrome.tabs.remove(view.tabId).catch(console.warn)
+  }
+}
+
+async function syncCastTab() {
+  const [{ state }, view] = await Promise.all([rtc({ type: 'state' }), getCastTab()])
+  const cast = state.cast
+  if (cast && !cast.local && view?.id === cast.id && view.session === state.session) return
+  await clearCastTab(view)
+  if (!cast) return
+  await chrome.storage.session.remove('warning')
+  if (cast.local) return
+  try {
+    const tab = await chrome.tabs.create({ url: castViewerUrl(cast.id) })
+    await chrome.storage.session.set({ castTab: { id: cast.id, session: state.session, tabId: tab.id } })
+  } catch (error) {
+    await rtc({ type: 'stopCast', session: state.session, castId: cast.id })
+    await chrome.storage.session.set({ warning: 'Не удалось открыть Web-cast: ' + error.message })
+  }
+}
+
+async function stopCastForTab(view) {
+  await clearCastTab(view, false)
+  await rtc({ type: 'stopCast', session: view.session, castId: view.id })
+}
+
 async function disconnectRoom() {
   const room = await getRoom()
   await chrome.storage.session.remove(['room', 'roomNote'])
@@ -98,6 +133,7 @@ async function disconnectRoom() {
     await rtc({ type: 'disconnect' })
   } finally {
     await clearStreamingTab()
+    await clearCastTab(await getCastTab())
   }
 }
 
@@ -197,14 +233,15 @@ async function editor(tabId, operation, text = '') {
 }
 async function shareActivePage() {
   const { state } = await rtc({ type: 'state' })
-  if (state.phase !== 'stable') throw new Error('Нет соединения')
+  if (state.phase !== 'stable' || state.castPending)
+    throw new Error('Синхронизация страниц сейчас недоступна')
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
   const url = webUrl(tab?.url)
   if (roomLink(url)) throw new Error('Выберите вкладку страницы, которую хотите отправить')
   await runSiteOperation(async () => {
     const connection = (await rtc({ type: 'state' })).state
-    if (connection.session !== state.session || connection.phase !== 'stable')
-      throw new Error('Соединение прервалось')
+    if (connection.session !== state.session || connection.phase !== 'stable' || connection.castPending)
+      throw new Error('Состояние совместного просмотра изменилось')
     if ((await chrome.tabs.get(tab.id)).url !== url)
       throw new Error('Вкладка изменилась во время запуска Capture')
     const pageId = crypto.randomUUID()
@@ -301,6 +338,7 @@ async function beginConnection(room, host) {
     hostId: host.id,
     name: room.name,
     host: host.from,
+    cast: host.cast,
     turn,
   })
 }
@@ -354,7 +392,7 @@ async function enrollHost(room, messages) {
       type: 'hostLeft', id: crypto.randomUUID(), from: room.name,
       session: previous.session, hostId: previous.id,
     }) : ''
-    const line = signalLine({ type: 'host', id: room.id, from: room.name, session: room.sessionName })
+    const line = signalLine({ type: 'host', id: room.id, from: room.name, session: room.sessionName, cast: true })
     const append = room.reuse || room.election
     const result = await editor(room.tabId, append ? 'append' : 'replace', (append ? '\n' : '') + close + line)
     if (result.waiting && (await getRoom())?.id === room.id) {
@@ -526,11 +564,25 @@ async function handle(m, sender) {
         }
         await chrome.storage.session.remove('warning')
         await clearStreamingTab()
+        await clearCastTab(await getCastTab())
       })
       return {}
     }
     if (m.type === 'streamStopped' && uuid(m.pageId)) {
       await runSiteOperation(() => clearStreamingTab(m.pageId, m.closeReceiver === true))
+      return {}
+    }
+    if (m.type === 'castChanged') {
+      await runSiteOperation(syncCastTab)
+      return {}
+    }
+    if (m.type === 'castError') {
+      await runSiteOperation(async () => {
+        const { state } = await rtc({ type: 'state' })
+        if (state.session === m.session && state.phase === 'stable') {
+          await chrome.storage.session.set({ warning: 'Не удалось начать Web-cast: ' + m.error })
+        }
+      })
       return {}
     }
     if (m.type === 'remoteSite' && uuid(m.pageId) && uuid(m.navigationId)) {
@@ -584,6 +636,11 @@ async function handle(m, sender) {
       const { state } = await rtc({ type: 'state' })
       if (state.stream) await stopStreaming({ ...state.stream, session: state.session }, undefined, true)
     })
+  } else if (m.type === 'stop-cast') {
+    await runSiteOperation(async () => {
+      const { state } = await rtc({ type: 'state' })
+      if (state.cast) await rtc({ type: 'stopCast', session: state.session, castId: state.cast.id })
+    })
   } else if (m.type === 'disconnect') await runSiteOperation(disconnectRoom)
   else if (m.type !== 'state') throw new Error('Неизвестная команда')
   const stored = await chrome.storage.session.get(['streamingTab', 'warning', 'room', 'roomNote'])
@@ -607,14 +664,21 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
 })
 chrome.tabs.onRemoved.addListener((tabId) => {
   void runSiteOperation(async () => {
-    const [room, site] = await Promise.all([getRoom(), getStreamingTab()])
+    const [room, site, cast] = await Promise.all([getRoom(), getStreamingTab(), getCastTab()])
     if (room?.tabId === tabId || site?.tabId === tabId) await disconnectRoom()
+    else if (cast?.tabId === tabId) await stopCastForTab(cast)
   }).catch(console.warn)
 })
 chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
   if (!change.status && !change.url && change.discarded === undefined) return
   const completedUrl = change.status === 'complete' ? tab.url : undefined
-  void runSiteOperation(() => updateStreamingTab(tabId, completedUrl)).catch(console.warn)
+  void runSiteOperation(async () => {
+    if (change.url) {
+      const cast = await getCastTab()
+      if (cast?.tabId === tabId && change.url !== castViewerUrl(cast.id)) await stopCastForTab(cast)
+    }
+    await updateStreamingTab(tabId, completedUrl)
+  }).catch(console.warn)
 })
 chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
   void runSiteOperation(async () => {

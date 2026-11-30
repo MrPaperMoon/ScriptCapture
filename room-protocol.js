@@ -43,6 +43,7 @@ export function signalLine(message) {
   if (message.to) fields.push('to=' + encodeURIComponent(message.to))
   if (message.hostId) fields.push('host_id=' + message.hostId)
   if (message.generation) fields.push('generation=' + message.generation)
+  if (message.type === 'host' && message.cast) fields.push('cast=1')
   // Keep the browser's native SDP and ICE payloads intact.
   if (message.description) fields.push('rtc=' + JSON.stringify(message.description))
   if (message.type === 'ice') fields.push('rtc=' + JSON.stringify(message.candidate))
@@ -85,6 +86,7 @@ export function readSignals(text, session) {
       if (!Number.isSafeInteger(generation) || generation < 0) continue
 
       const message = { type, from, to, session: name, id: fields.get('message_id'), generation }
+      if (type === 'host' && fields.get('cast') === '1') message.cast = true
       if (type === 'hostLeft') {
         message.hostId = fields.get('host_id')
         if (!uuid(message.hostId)) continue

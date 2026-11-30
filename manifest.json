@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ScriptCapture — Watch Together",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "minimum_chrome_version": "125",
   "description": "Смотрите видео вместе, управляйте плеером с любого устройства и общайтесь по аудио или видео.",
   "icons": {

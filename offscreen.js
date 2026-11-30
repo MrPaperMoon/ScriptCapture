@@ -1,6 +1,6 @@
 import { WatchSession } from './session.js'
 import { captureDevice, deviceName, devicePermission, devicePermissions } from './media-devices.js'
-import { previewPort, servePreview } from './media-preview.js'
+import { castPreviewPort, castViewerPath, previewPort, servePreview } from './media-preview.js'
 
 const notify = (type, data = {}) =>
   chrome.runtime.sendMessage({ target: 'background', ...data, type }).catch(() => {})
@@ -9,6 +9,11 @@ let sentStructure
 const remoteAudio = document.getElementById('remote-audio')
 const previews = new Map()
 let audioTrack
+let castChoice
+
+function choosingCast() {
+  return Boolean(castChoice && !castChoice.cancelled && castChoice.peer === session.peerConnection)
+}
 
 function updateMedia() {
   const next = session.remoteTrack('audio')
@@ -54,7 +59,13 @@ function sendStructure({ pageId, navigationId, frames }) {
 
 const session = new WatchSession({
   onMedia: updateMedia,
+  onCast: () => {
+    if (castChoice && !session.cast?.local) castChoice.cancelled = true
+    updateMedia()
+    void notify('castChanged')
+  },
   onClose: (id, hadAnswer) => {
+    if (castChoice) castChoice.cancelled = true
     receivedSite = null
     void notify('closed', { session: id, hadAnswer })
   },
@@ -63,6 +74,7 @@ const session = new WatchSession({
     void notify('streamStopped', { session: sessionId, pageId, closeReceiver })
   },
   onSite: ({ pageId, navigationId, frames, reload }) => {
+    if (castChoice) castChoice.cancelled = true
     trackSite({ pageId, navigationId, frames })
     void notify('remoteSite', { session: session.session, pageId, navigationId, reload })
   },
@@ -81,10 +93,42 @@ const session = new WatchSession({
   },
 })
 chrome.runtime.onConnect.addListener((port) => {
-  if (port.name !== previewPort || port.sender?.url !== chrome.runtime.getURL('popup.html')) return
-  const refresh = servePreview(port, () => session.remoteTrack('video'), () => previews.delete(port))
+  let remoteTrack
+  let kinds
+  if (port.name === previewPort && port.sender?.url === chrome.runtime.getURL('popup.html')) {
+    remoteTrack = () => session.remoteTrack('video')
+  } else if (port.name === castPreviewPort) {
+    const cast = session.cast
+    if (!cast || cast.local || port.sender?.url !== chrome.runtime.getURL(castViewerPath(cast.id))) {
+      port.disconnect()
+      return
+    }
+    kinds = ['video', 'audio']
+    remoteTrack = kind => session.cast === cast
+      ? session.remoteTrack(kind === 'video' ? 'castVideo' : 'castAudio') : null
+  } else return
+  const refresh = servePreview(port, remoteTrack, () => previews.delete(port), kinds)
   previews.set(port, refresh)
 })
+
+async function chooseDisplay() {
+  if (castChoice || session.phase !== 'stable' || !session.castAvailable)
+    throw new Error('Web-cast недоступен в текущем соединении')
+  const choice = { peer: session.peerConnection, session: session.session, cancelled: false }
+  castChoice = choice
+  try {
+    const media = await navigator.mediaDevices.getDisplayMedia({
+      video: true, audio: { suppressLocalAudioPlayback: false }, selfBrowserSurface: 'exclude',
+    })
+    await runCommand(() => session.startCast(crypto.randomUUID(), media, choice))
+  } catch (error) {
+    if (error.name === 'NotAllowedError' || choice.cancelled) return
+    void notify('castError', { session: choice.session, error: error.message })
+    throw error
+  } finally {
+    castChoice = null
+  }
+}
 
 async function toggleDevice(kind, expectedSession, granted) {
   if (!Object.hasOwn(deviceName, kind) || !session.canSendMedia(kind) ||
@@ -120,6 +164,7 @@ async function command(message) {
       }
       break
     case 'disconnect':
+      if (castChoice) castChoice.cancelled = true
       try {
         if (session.connected) session.broadcast({ type: 'bye' })
       } finally {
@@ -134,7 +179,8 @@ async function command(message) {
       break
     }
     case 'shareSite':
-      if (message.session !== session.session) throw new Error('Соединение изменилось')
+      if (message.session !== session.session || choosingCast())
+        throw new Error('Состояние совместного просмотра изменилось')
       session.send({ type: 'site', pageId: message.pageId, url: message.url, frames: message.frames })
       trackSite(session.stream, true)
       sentStructure = JSON.stringify(message.frames)
@@ -167,6 +213,9 @@ async function command(message) {
         session.send({ type: 'stop', pageId: message.pageId, closeReceiver: message.closeReceiver })
       }
       break
+    case 'stopCast':
+      if (message.session === session.session) session.stopCast(message.castId)
+      break
     case 'roomText': {
       const current = session.session
       try {
@@ -198,15 +247,27 @@ async function command(message) {
   }
 
   const state = session.state()
+  state.castPending = choosingCast()
   state.media.speaker = !remoteAudio.muted
   return { state, outbox: session.outbox, permission }
 }
 
 let serial = Promise.resolve()
+function runCommand(operation) {
+  const result = serial.then(operation)
+  serial = result.catch(() => {})
+  return result
+}
+
 chrome.runtime.onMessage.addListener((m, sender, respond) => {
-  if (m.target !== 'offscreen' || sender.id !== chrome.runtime.id || sender.tab) return
-  const operation = serial.then(() => command(m))
-  serial = operation.catch(() => {})
+  if (m?.target !== 'offscreen' || sender.id !== chrome.runtime.id) return
+  let operation
+  if (m.type === 'cast' && sender.url === chrome.runtime.getURL('popup.html')) {
+    // Call immediately to keep the activation passed by the popup click.
+    operation = chooseDisplay()
+  } else if (!sender.tab && sender.url !== chrome.runtime.getURL('popup.html')) {
+    operation = runCommand(() => command(m))
+  } else return
   operation.then(
     (result) => respond({ ok: true, ...result }),
     (e) => respond({ ok: false, error: e.message }),

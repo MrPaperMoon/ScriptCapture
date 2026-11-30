@@ -8,7 +8,7 @@
 </head>
 
 <body>
-    <header><span class="logo"><img src="icons/smart-display.svg" width="24" height="24" alt=""></span>
+    <header><span class="logo"><span class="button-icon display-icon" aria-hidden="true"></span></span>
         <div>
             <h1>Watch Together</h1><small>Инструмент совместного просмотра фильмов</small>
         </div>
@@ -30,13 +30,17 @@
         </div>
         <div class="call-controls" role="group" aria-label="Управление звонком">
             <div class="call-inputs">
-                <button id="microphone" type="button" aria-label="Микрофон" aria-pressed="false"><img width="24" height="24" src="icons/mic_off.svg" alt=""></button>
-                <button id="camera" type="button" aria-label="Камера" aria-pressed="false"><img width="24" height="24" src="icons/camera_video_off.svg" alt=""></button>
+                <button id="microphone" type="button" aria-label="Микрофон" aria-pressed="false"><span class="button-icon" aria-hidden="true"></span></button>
+                <button id="camera" type="button" aria-label="Камера" aria-pressed="false"><span class="button-icon" aria-hidden="true"></span></button>
             </div>
-            <button id="speaker" type="button" aria-label="Звук собеседника" aria-pressed="true"><img width="24" height="24" src="icons/volume_up.svg" alt=""></button>
+            <button id="speaker" type="button" aria-label="Звук собеседника" aria-pressed="true"><span class="button-icon" aria-hidden="true"></span></button>
         </div>
-        <button id="capture">Capture on site</button>
-        <button id="pause" hidden>Приостановить стриминг</button>
+        <button id="capture" type="button">Capture on site</button>
+        <button id="cast" class="outline" type="button">
+            <span class="button-icon cast-icon" aria-hidden="true"></span>Web-cast site
+        </button>
+        <button id="stop-cast" class="outline" type="button" hidden>Остановить Web-cast</button>
+        <button id="pause" class="secondary" type="button" hidden>Приостановить стриминг</button>
         <p id="site"></p>
     </section>
     <button id="disconnect" class="secondary" hidden>Отключиться</button>

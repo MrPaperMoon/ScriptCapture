@@ -20,7 +20,8 @@ void chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
 
 async function request(type, kind) {
   const url = type === 'join' || type === 'create' ? roomInput.value : undefined
-  const response = await chrome.runtime.sendMessage({ target: 'background', type, url, kind })
+  const target = type === 'cast' ? 'offscreen' : 'background'
+  const response = await chrome.runtime.sendMessage({ target, type, url, kind })
 
   if (!response?.ok) {
     throw new Error(response?.error || 'Расширение недоступно')
@@ -94,7 +95,7 @@ function renderControl(id, enabled, available, icon, title) {
   button.disabled = working || !available
   button.setAttribute('aria-pressed', String(enabled))
   button.title = title
-  button.querySelector('img').src = 'icons/' + icon + '.svg'
+  button.firstElementChild.style.setProperty('--icon', 'url("icons/' + icon + '.svg")')
 }
 
 function renderMedia(media, ready) {
@@ -114,8 +115,9 @@ function renderMedia(media, ready) {
 }
 
 function render({ state, streamingTab, warning, room, roomNote, name }) {
-  const streaming = state.phase === 'streaming'
-  const ready = state.phase === 'stable' || streaming
+  const streaming = Boolean(state.stream)
+  const casting = Boolean(state.cast)
+  const ready = state.phase === 'stable' || state.phase === 'streaming'
   const idle = state.phase === 'idle'
   const signaling = state.phase === 'signaling'
 
@@ -124,19 +126,25 @@ function render({ state, streamingTab, warning, room, roomNote, name }) {
   roomUrl = room?.url ?? ''
   get('setup').hidden = !idle || Boolean(room)
   get('ready').hidden = !ready
-  get('capture').hidden = streaming
+  get('capture').hidden = streaming || casting || state.castPending
+  get('cast').hidden = streaming || casting
+  get('cast').disabled = !state.castAvailable || state.castPending
+  get('cast').title = state.castAvailable ? '' : 'Для Web-cast обновите расширение у обоих участников'
+  get('stop-cast').hidden = !casting
   get('pause').hidden = !streaming
-  get('copy').hidden = streaming || !canCopy
+  get('copy').hidden = streaming || casting || !canCopy
   get('disconnect').hidden = !room && idle
   renderMedia(state.media, ready)
 
-  get('roomNote').textContent = streaming ? '' : roomNote || ''
+  get('roomNote').textContent = streaming || casting ? '' : roomNote || ''
   let hint = 'Смотрите видео вместе и управляйте просмотром с любого устройства.'
   if (streaming) {
     hint = streamingTab?.attached && streamingTab.navigationId === state.stream.navigationId
       ? 'Оба участника могут управлять страницей. ' + state.stream.url
       : 'Ждём загрузки страницы…'
   }
+  if (casting) hint = state.cast.local ? 'Вы показываете экран.' : 'Собеседник показывает экран.'
+  if (state.castPending) hint = 'Выберите вкладку, окно или экран в Chrome.'
 
   get('site').textContent = warning || hint
 }
@@ -169,7 +177,7 @@ async function act(type, kind) {
   }
 }
 
-for (const id of ['create', 'join', 'capture', 'pause', 'disconnect']) {
+for (const id of ['create', 'join', 'capture', 'cast', 'stop-cast', 'pause', 'disconnect']) {
   get(id).onclick = () => act(id)
 }
 get('microphone').onclick = () => act('toggleDevice', 'audio')
