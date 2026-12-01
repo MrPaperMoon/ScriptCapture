@@ -187,6 +187,16 @@ p {
 #error {
   color: #ffb0a9;
 }
+#diagnosisStatus {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #542c32;
+  color: #fff;
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
 #roomNote:empty {
   display: none;
 }

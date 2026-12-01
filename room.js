@@ -23,7 +23,8 @@
   instruction.append(capture, '.')
   const streaming = document.createElement('div')
   streaming.textContent = 'Совместный показ уже идёт.'
-  banner.append(title, instruction, streaming)
+  const diagnosisStatus = document.createElement('div')
+  banner.append(title, instruction, streaming, diagnosisStatus)
 
   let pending = false
   async function tick() {
@@ -33,9 +34,16 @@
       const result = await chrome.runtime.sendMessage({ target: 'background', type: 'roomTick' })
       if (!result?.ok) return
       const connected = result.connection === 'stable' || result.connection === 'streaming'
-      if (connected) {
-        instruction.hidden = result.connection === 'streaming'
-        streaming.hidden = !instruction.hidden
+      const diagnosis = result.diagnosis
+      if (diagnosis || connected) {
+        const heading = diagnosis ? 'Диагностика' : 'Соединение установлено'
+        if (title.textContent !== heading) title.textContent = heading
+        banner.style.background = diagnosis ? '#542c32' : '#173a31'
+        instruction.hidden = Boolean(diagnosis) || result.connection === 'streaming'
+        streaming.hidden = Boolean(diagnosis) || result.connection !== 'streaming'
+        diagnosisStatus.hidden = !diagnosis
+        const status = diagnosis ?? ''
+        if (diagnosisStatus.textContent !== status) diagnosisStatus.textContent = status
         if (!notice.isConnected) document.documentElement.append(notice)
         if (!banner.isConnected) shadow.append(banner)
       } else {

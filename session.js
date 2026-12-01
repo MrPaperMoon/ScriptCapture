@@ -1,5 +1,6 @@
 import { STUN, decodeSignal, validFrameResource, validPointer, validStructure, webUrl } from './protocol.js'
 import { readSignals, isName, isSessionName, roomLink, uuid } from './room-protocol.js'
+import { UdpDiagnosis, udpDiagnosisStatus } from './udp-diagnosis.js'
 
 const mediaKinds = { audio: 'audio', video: 'video', castVideo: 'video', castAudio: 'audio' }
 
@@ -23,6 +24,7 @@ export class WatchSession {
     onStop = () => {},
     onMedia = () => {},
     onCast = () => {},
+    onDiagnosis = () => {},
   } = {}) {
     this.onSite = onSite
     this.onStop = onStop
@@ -31,6 +33,7 @@ export class WatchSession {
     this.onData = onData
     this.onMedia = onMedia
     this.onCast = onCast
+    this.onDiagnosis = onDiagnosis
     this.localMedia = {}
     this.peers = new Map()
     this.seen = new Set()
@@ -155,6 +158,7 @@ export class WatchSession {
       session: this.session,
       phase: this.phase,
       status: this.status,
+      diagnosis: this.diagnosisNotice(),
       stream: this.stream ?? null,
       cast: this.cast ? { id: this.cast.id, local: this.cast.local } : null,
       castAvailable: this.castAvailable,
@@ -166,6 +170,97 @@ export class WatchSession {
         audioAvailable: this.canSendMedia('audio'), videoAvailable: this.canSendMedia('video'),
       },
     }
+  }
+  diagnosisNotice() {
+    const available = Boolean(this.session && this.connectionIssue)
+    if (!available && !this.diagnosis) return null
+    const result = this.diagnosis?.result
+    return {
+      session: this.diagnosis?.session ?? this.session,
+      available,
+      running: result === 'checking',
+      status: udpDiagnosisStatus[result] ?? '',
+    }
+  }
+  clearDiagnosis() {
+    clearTimeout(this.diagnosis?.timer)
+    this.diagnosis?.probe?.stop()
+    this.diagnosis = null
+  }
+  reportConnectionIssue(id, publish) {
+    const { session, generation } = this
+    if (!session || !id || (this.connectionIssue?.peer === id && this.connectionIssue.generation === generation)) return
+    if (this.diagnosis?.result !== 'checking') this.clearDiagnosis()
+    this.connectionIssue = { peer: id, generation }
+    if (publish) this.signal(id, 'rtcCheck', { check: { type: 'failure' } })
+  }
+  startDiagnosis() {
+    const peer = this.connectionIssue?.peer
+    if (!this.session || !peer) throw new Error('Диагностика доступна после ошибки соединения')
+    if (this.diagnosis?.result === 'checking') return
+    if (this.host === this.id) this.beginDiagnosis(peer, crypto.randomUUID())
+    else {
+      this.createDiagnosis(peer, null)
+      this.signal(peer, 'rtcCheck', { check: { type: 'request' } })
+    }
+  }
+  createDiagnosis(peer, run) {
+    this.clearDiagnosis()
+    const diagnosis = { session: this.session, peer, run, result: 'checking' }
+    diagnosis.timer = setTimeout(() => this.completeDiagnosis(diagnosis, 'inconclusive'), 25000)
+    this.diagnosis = diagnosis
+    return diagnosis
+  }
+  beginDiagnosis(peer, run) {
+    const diagnosis = this.createDiagnosis(peer, run)
+    const send = check => this.signal(peer, 'rtcCheck', { check: { ...check, run } })
+    const offerer = this.host === this.id
+    const probe = new UdpDiagnosis({
+      offerer,
+      send: check => {
+        if (this.diagnosis === diagnosis && this.session === diagnosis.session) send(check)
+      },
+      onResult: result => {
+        if (this.diagnosis !== diagnosis) return
+        diagnosis.localResult = result
+        send({ type: 'result', result })
+        this.checkDiagnosisResults(diagnosis)
+      },
+    })
+    diagnosis.probe = probe
+    if (offerer) send({ type: 'start' })
+    probe.start()
+  }
+  checkDiagnosisResults(diagnosis) {
+    const { localResult, remoteResult } = diagnosis
+    if (!localResult || !remoteResult) return
+    const results = [localResult, remoteResult]
+    this.completeDiagnosis(diagnosis, results.includes('inconclusive') ? 'inconclusive'
+      : results.includes('failed') ? 'failed' : 'ok')
+  }
+  completeDiagnosis(diagnosis, result) {
+    if (this.diagnosis !== diagnosis || diagnosis.result !== 'checking') return
+    clearTimeout(diagnosis.timer)
+    diagnosis.probe?.stop()
+    diagnosis.result = result
+    this.onDiagnosis(diagnosis.session)
+  }
+  webRtcFailure(id, reason) {
+    const peer = this.peers.get(id)
+    if (peer) return this.recover(id, peer, reason)
+    this.holdConnectionError(id, reason)
+  }
+  holdConnectionError(id, reason) {
+    this.outbox = this.outbox.filter(message => message.type === 'rtcCheck')
+    this.reportConnectionIssue(id, true)
+    clearTimeout(this.timer)
+    for (const track of Object.values(this.localMedia)) track.stop()
+    this.localMedia = {}
+    for (const peerId of this.peers.keys()) this.releasePeer(peerId)
+    this.endStream()
+    this.endCast()
+    // Keep the Avito session open so either participant can request a check.
+    this.transition('error', reason)
   }
   transition(phase, status) {
     const changed = this.phase !== phase
@@ -194,6 +289,7 @@ export class WatchSession {
     if (this.phase !== 'idle' && !(this.phase === 'signaling' && !this.session)) {
       throw new Error('Сначала отключитесь от текущей комнаты')
     }
+    this.clearDiagnosis()
     this.id = name
     this.session = session
     this.host = host
@@ -207,22 +303,25 @@ export class WatchSession {
       return
     }
     this.transition('connection', 'Устанавливаем соединение')
-    this.timer = setTimeout(() => this.fail('Время ожидания истекло. Создайте новое подключение'), 180000)
+    this.timer = setTimeout(() => this.webRtcFailure(host, 'Истекло время установки соединения WebRTC'), 180000)
     await this.offer(host)
   }
   async offer(partner) {
-    const peer = this.peer(partner, true)
-    const castStream = this.hostSupportsCast ? new MediaStream() : null
-    for (const [kind, mediaKind] of Object.entries(mediaKinds)) {
-      if (!castStream && kind !== mediaKind) continue
-      const { sender } = peer.pc.addTransceiver(mediaKind, {
-        streams: kind === mediaKind ? [] : [castStream],
-      })
-      if (this.localMedia[kind]) await sender.replaceTrack(this.localMedia[kind])
-    }
-    await peer.pc.setLocalDescription(await peer.pc.createOffer())
-    if (this.peers.get(partner) === peer) {
-      this.publishDescription(partner, peer, 'offer')
+    const session = this.session
+    try {
+      const peer = this.peer(partner, true)
+      const castStream = this.hostSupportsCast ? new MediaStream() : null
+      for (const [kind, mediaKind] of Object.entries(mediaKinds)) {
+        if (!castStream && kind !== mediaKind) continue
+        const { sender } = peer.pc.addTransceiver(mediaKind, {
+          streams: kind === mediaKind ? [] : [castStream],
+        })
+        if (this.localMedia[kind]) await sender.replaceTrack(this.localMedia[kind])
+      }
+      await peer.pc.setLocalDescription(await peer.pc.createOffer())
+      if (this.peers.get(partner) === peer) this.publishDescription(partner, peer, 'offer')
+    } catch (error) {
+      if (this.session === session) this.webRtcFailure(partner, 'Ошибка WebRTC: ' + error.message)
     }
   }
   publishDescription(id, peer, type) {
@@ -231,7 +330,7 @@ export class WatchSession {
     peer.localCandidates = null
   }
   signal(to, type, data = {}) {
-    if (this.phase === 'idle' || this.phase === 'error') return
+    if (this.phase === 'idle' || (this.phase === 'error' && type !== 'rtcCheck')) return
     if (this.outbox.length >= 200) throw new Error('Слишком много сообщений подключения')
     this.outbox.push({
       session: this.session,
@@ -252,18 +351,19 @@ export class WatchSession {
     previous.pc.close()
     this.onMedia()
   }
-  recover(id, peer, reason) {
+  recover(id, peer, reason, check = true) {
     if (this.peers.get(id) !== peer || peer.closing) return
     if (!peer.opened) {
-      this.connectionFailed(reason)
+      this.holdConnectionError(id, reason)
       return
     }
+    if (check) this.reportConnectionIssue(id, true)
     this.releasePeer(id)
     this.endStream()
     this.endCast()
     this.transition('reconnecting', 'Восстанавливаем соединение через комнату Avito…')
     clearTimeout(this.timer)
-    this.timer = setTimeout(() => this.connectionFailed('Участник не ответил при восстановлении соединения'), 180000)
+    this.timer = setTimeout(() => this.webRtcFailure(id, 'Участник не ответил при восстановлении соединения'), 180000)
     if (this.host === this.id) {
       this.generation++
       this.signal(id, 'restart')
@@ -285,7 +385,7 @@ export class WatchSession {
     }
     p.timer = setTimeout(() => {
       if (this.peers.get(id) === p)
-        this.connectionFailed('Участник не подключился за 3 минуты. Попробуйте новую комнату или TURN')
+        this.recover(id, p, 'Истекло время установки соединения WebRTC')
     }, 180000)
     pc.onicecandidate = ({ candidate }) => {
       if (this.peers.get(id) !== p) return
@@ -301,11 +401,10 @@ export class WatchSession {
       const stage = p.opened ? 'Открытый канал прервался' : 'Канал WebRTC не открылся'
       const dtls = pc.sctp?.transport?.state ?? 'недоступно'
       const detail = 'ICE: ' + pc.iceConnectionState + ', DTLS: ' + dtls + ', соединение: ' + pc.connectionState
-      const suggestion =
-        this.rtcConfig === STUN && pc.iceConnectionState === 'failed'
-          ? '. В этой сети может потребоваться TURN'
-          : ''
-      return stage + ' (' + detail + ')' + suggestion
+      return stage + ' (' + detail + ')'
+    }
+    pc.oniceconnectionstatechange = () => {
+      if (pc.iceConnectionState === 'failed') this.recover(id, p, connectionFailure())
     }
     pc.onconnectionstatechange = () => {
       if (this.peers.get(id) !== p) return
@@ -445,27 +544,60 @@ export class WatchSession {
   }
   ready() {
     clearTimeout(this.timer)
+    this.connectionIssue = null
     this.transition('stable', 'Соединение установлено')
     this.sendCameraState()
   }
+  async receiveDiagnosis(m) {
+    if (m.to !== this.id || m.from === this.id || this.seen.has(m.id)) return
+    if (this.partner && m.from !== this.partner) return
+    if (this.host !== this.id && m.from !== this.host) return
+    const check = m.check
+    if (check.type === 'failure' && m.generation !== this.generation) return
+    if (this.seen.size >= 5000) throw new Error('Слишком много сообщений в комнате')
+    this.seen.add(m.id)
+    const diagnosis = this.diagnosis
+    const knownPeer = this.connectionIssue?.peer === m.from
+    if (check.type === 'failure') {
+      this.reportConnectionIssue(m.from, false)
+    } else if (check.type === 'request' && this.host === this.id && knownPeer) {
+      this.startDiagnosis()
+    } else if (check.type === 'start' && this.host !== this.id &&
+        (knownPeer || (diagnosis?.peer === m.from && diagnosis.result === 'checking'))) {
+      if (diagnosis?.run !== check.run) this.beginDiagnosis(m.from, check.run)
+    } else if (diagnosis?.run && diagnosis.run === check.run && diagnosis.peer === m.from && diagnosis.result === 'checking') {
+      if (check.type === 'result') {
+        diagnosis.remoteResult = check.result
+        this.checkDiagnosisResults(diagnosis)
+      } else {
+        await diagnosis.probe.receive(check)
+      }
+    }
+  }
   async receive(text) {
-    if (!this.session || this.phase === 'error') return
+    if (!this.session) return
     const session = this.session
     const messages = readSignals(text, session)
+    for (const m of messages) {
+      if (this.session !== session) return
+      if (m.type === 'rtcCheck') await this.receiveDiagnosis(m)
+    }
     // An open DataChannel still receives bye. During handshake, the editor is the only notification path.
     if (!this.connected && this.hostId && messages.some(m =>
       m.type === 'hostLeft' && m.session === session && m.hostId === this.hostId)) {
       this.connectionFailed('Попытка подключения завершена')
       return
     }
+    if (this.phase === 'error') return
     for (const m of messages) {
       if (this.session !== session) return
+      if (m.type === 'rtcCheck') continue
       if (this.partner && m.from !== this.partner) continue
       if (m.to !== this.id || m.from === this.id || this.seen.has(m.id)) continue
       if (this.host !== this.id && m.from !== this.host) continue
       if (this.seen.size >= 5000) throw new Error('Слишком много сообщений в комнате')
       this.seen.add(m.id)
-      let p = this.peers.get(m.from)
+      const p = this.peers.get(m.from)
       const generation = m.generation ?? 0
       if (
         m.type === 'restart' &&
@@ -479,58 +611,66 @@ export class WatchSession {
         this.generation = generation
         this.transition('reconnecting', 'Восстанавливаем соединение через комнату Avito…')
         clearTimeout(this.timer)
-        this.timer = setTimeout(() => this.fail('Истекло время восстановления соединения'), 180000)
+        this.timer = setTimeout(() => this.webRtcFailure(m.from, 'Истекло время восстановления соединения'), 180000)
         await this.offer(m.from)
         continue
       }
       // Candidates and descriptions belong to one ICE generation.
       if (generation !== this.generation) continue
       if (m.type === 'reconnect' && this.host === this.id && p?.opened) {
-        this.recover(m.from, p, 'Участник запросил переподключение')
+        this.recover(m.from, p, 'Участник запросил переподключение', false)
         continue
       }
-      if (m.type === 'offer' && this.host === this.id) {
-        if (p?.pc.remoteDescription) continue
-        if (m.description?.type !== 'offer') throw new Error('Ожидается offer')
-        p ??= this.peer(m.from, false)
-        await p.pc.setRemoteDescription(decodeSignal(JSON.stringify({ v: 1, ...m.description })))
-        if (this.peers.get(m.from) !== p) return
-        const castStream = new MediaStream()
-        for (const [kind, transceiver] of Object.entries(mediaSlots(p.pc))) {
-          if (transceiver.stopped) continue
-          transceiver.direction = 'sendrecv'
-          if (kind !== transceiver.receiver.track.kind) transceiver.sender.setStreams(castStream)
-          const track = this.localMedia[kind]
-          if (track) await transceiver.sender.replaceTrack(track)
-        }
-        this.partner = m.from
-        if (this.phase === 'signaling') this.transition('connection', 'Устанавливаем соединение')
-        for (const c of p.candidates) await p.pc.addIceCandidate(c)
-        p.candidates = []
-        await p.pc.setLocalDescription(await p.pc.createAnswer())
-        if (this.peers.get(m.from) !== p) return
-        this.publishDescription(m.from, p, 'answer')
-      } else if (
-        m.type === 'answer' &&
-        this.host !== this.id &&
-        p?.pc.signalingState === 'have-local-offer'
-      ) {
-        if (m.description?.type !== 'answer') throw new Error('Ожидается answer')
-        await p.pc.setRemoteDescription(decodeSignal(JSON.stringify({ v: 1, ...m.description })))
-        for (const c of p.candidates) await p.pc.addIceCandidate(c)
-        p.candidates = []
-      } else if (m.type === 'ice') {
-        if (!p) continue
-        if (
-          m.candidate !== null &&
-          (!m.candidate || typeof m.candidate.candidate !== 'string' || m.candidate.candidate.length > 4096)
-        )
-          throw new Error('Неверный ICE-кандидат')
-        if (p.pc.remoteDescription) await p.pc.addIceCandidate(m.candidate)
-        else {
-          if (p.candidates.length >= 128) throw new Error('Слишком много ICE-кандидатов')
-          p.candidates.push(m.candidate)
-        }
+      try {
+        await this.receivePeerSignal(m, p)
+      } catch (error) {
+        if (this.session !== session) return
+        this.webRtcFailure(m.from, 'Ошибка WebRTC: ' + error.message)
+      }
+    }
+  }
+  async receivePeerSignal(m, p) {
+    if (m.type === 'offer' && this.host === this.id) {
+      if (p?.pc.remoteDescription) return
+      if (m.description?.type !== 'offer') throw new Error('Ожидается offer')
+      const description = decodeSignal(JSON.stringify({ v: 1, ...m.description }))
+      this.partner = m.from
+      p ??= this.peer(m.from, false)
+      await p.pc.setRemoteDescription(description)
+      if (this.peers.get(m.from) !== p) return
+      const castStream = new MediaStream()
+      for (const [kind, transceiver] of Object.entries(mediaSlots(p.pc))) {
+        if (transceiver.stopped) continue
+        transceiver.direction = 'sendrecv'
+        if (kind !== transceiver.receiver.track.kind) transceiver.sender.setStreams(castStream)
+        const track = this.localMedia[kind]
+        if (track) await transceiver.sender.replaceTrack(track)
+      }
+      if (this.phase === 'signaling') this.transition('connection', 'Устанавливаем соединение')
+      for (const c of p.candidates) await p.pc.addIceCandidate(c)
+      p.candidates = []
+      await p.pc.setLocalDescription(await p.pc.createAnswer())
+      if (this.peers.get(m.from) !== p) return
+      this.publishDescription(m.from, p, 'answer')
+    } else if (
+      m.type === 'answer' &&
+      this.host !== this.id &&
+      p?.pc.signalingState === 'have-local-offer'
+    ) {
+      if (m.description?.type !== 'answer') throw new Error('Ожидается answer')
+      await p.pc.setRemoteDescription(decodeSignal(JSON.stringify({ v: 1, ...m.description })))
+      for (const c of p.candidates) await p.pc.addIceCandidate(c)
+      p.candidates = []
+    } else if (m.type === 'ice' && p) {
+      if (
+        m.candidate !== null &&
+        (!m.candidate || typeof m.candidate.candidate !== 'string' || m.candidate.candidate.length > 4096)
+      )
+        throw new Error('Неверный ICE-кандидат')
+      if (p.pc.remoteDescription) await p.pc.addIceCandidate(m.candidate)
+      else {
+        if (p.candidates.length >= 128) throw new Error('Слишком много ICE-кандидатов')
+        p.candidates.push(m.candidate)
       }
     }
   }
@@ -568,6 +708,11 @@ export class WatchSession {
     const hadAnswer = phase === 'error' && this.host !== this.id &&
       Boolean(this.peers.get(this.host)?.pc.remoteDescription)
     clearTimeout(this.timer)
+    if (phase === 'idle') this.clearDiagnosis()
+    else if (this.diagnosis?.session === previous && this.diagnosis?.result === 'checking') {
+      this.completeDiagnosis(this.diagnosis, 'inconclusive')
+    }
+    this.connectionIssue = null
     for (const track of Object.values(this.localMedia)) track.stop()
     this.localMedia = {}
     for (const id of this.peers.keys()) this.releasePeer(id)

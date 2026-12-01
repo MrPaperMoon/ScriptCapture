@@ -1,4 +1,17 @@
-export const STUN = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] }
+export const STUN = {
+  iceServers: [
+    {
+      urls: [
+        'stun:stun.l.google.com:19302',
+        'stun:stun1.l.google.com:19302',
+        'stun:stun2.l.google.com:19302',
+      ],
+    },
+    { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.cloudflare.com:3479'] },
+    { urls: 'stun:stun.sipnet.ru:3478' },
+    { urls: 'stun:stun.plusofon.ru:3478' },
+  ],
+}
 export function webUrl(value) {
   if (typeof value !== 'string' || value.length > 8192) throw new Error('Некорректный URL')
   const url = new URL(value)

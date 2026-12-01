@@ -8,6 +8,7 @@ const COMMANDS = new Map([
   ['ice', 'Ice'],
   ['restart', 'Restart'],
   ['reconnect', 'Reconnect'],
+  ['rtcCheck', 'RtcCheck'],
 ])
 const TYPES = new Map([...COMMANDS].map(([type, label]) => [label, type]))
 
@@ -47,6 +48,7 @@ export function signalLine(message) {
   // Keep the browser's native SDP and ICE payloads intact.
   if (message.description) fields.push('rtc=' + JSON.stringify(message.description))
   if (message.type === 'ice') fields.push('rtc=' + JSON.stringify(message.candidate))
+  if (message.type === 'rtcCheck') fields.push('rtc=' + JSON.stringify(message.check))
   return '[' + message.from + '] ' + COMMANDS.get(message.type) + ': ' + fields.join(' ') + '\n'
 }
 
@@ -91,11 +93,18 @@ export function readSignals(text, session) {
         message.hostId = fields.get('host_id')
         if (!uuid(message.hostId)) continue
       }
-      if (type === 'ice' || type === 'offer' || type === 'answer') {
+      if (type === 'ice' || type === 'offer' || type === 'answer' || type === 'rtcCheck') {
         if (rtcStart === -1) continue
         const rtc = JSON.parse(body.slice(rtcStart + ' rtc='.length))
         if (type === 'ice') message.candidate = rtc
-        else message.description = rtc
+        else if (type === 'rtcCheck') {
+          if (!['failure', 'request', 'start', 'offer', 'answer', 'ice', 'result'].includes(rtc?.type)) continue
+          if (['start', 'offer', 'answer', 'ice', 'result'].includes(rtc.type) && !uuid(rtc.run)) continue
+          if (rtc.type === 'result' && !['ok', 'failed', 'inconclusive'].includes(rtc.result)) continue
+          if (rtc.type === 'ice' && (typeof rtc.candidate?.candidate !== 'string' || rtc.candidate.candidate.length > 4096)) continue
+          if (['offer', 'answer'].includes(rtc.type) && (typeof rtc.sdp !== 'string' || rtc.sdp.length > 16000)) continue
+          message.check = rtc
+        } else message.description = rtc
       }
       messages.push(message)
     } catch {

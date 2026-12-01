@@ -122,6 +122,11 @@ function render({ state, streamingTab, warning, room, roomNote, name }) {
   const signaling = state.phase === 'signaling'
 
   status.textContent = phaseNames[state.phase] + ' · ' + name + ' · ' + state.status
+  get('diagnose').hidden = !state.diagnosis?.available
+  get('diagnose').disabled = Boolean(state.diagnosis?.running)
+  const diagnosticStatus = state.diagnosis?.status ?? ''
+  get('diagnosisStatus').hidden = !diagnosticStatus
+  if (get('diagnosisStatus').textContent !== diagnosticStatus) get('diagnosisStatus').textContent = diagnosticStatus
   const canCopy = Boolean(room?.url) && (signaling || room.role === 'host')
   roomUrl = room?.url ?? ''
   get('setup').hidden = !idle || Boolean(room)
@@ -177,7 +182,7 @@ async function act(type, kind) {
   }
 }
 
-for (const id of ['create', 'join', 'capture', 'cast', 'stop-cast', 'pause', 'disconnect']) {
+for (const id of ['create', 'join', 'capture', 'cast', 'stop-cast', 'pause', 'diagnose', 'disconnect']) {
   get(id).onclick = () => act(id)
 }
 get('microphone').onclick = () => act('toggleDevice', 'audio')

@@ -59,6 +59,7 @@ function sendStructure({ pageId, navigationId, frames }) {
 
 const session = new WatchSession({
   onMedia: updateMedia,
+  onDiagnosis: id => { void notify('diagnosisPopup', { session: id }) },
   onCast: () => {
     if (castChoice && !session.cast?.local) castChoice.cancelled = true
     updateMedia()
@@ -170,6 +171,9 @@ async function command(message) {
       } finally {
         await session.disconnect()
       }
+      break
+    case 'diagnose':
+      session.startDiagnosis()
       break
     case 'captureClick': {
       if (!isCurrentSite(message) || !receivedSite.ready) break

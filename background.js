@@ -127,7 +127,8 @@ async function disconnectRoom() {
   await chrome.storage.session.remove(['room', 'roomNote'])
   try {
     const { state } = await rtc({ type: 'state' })
-    if (room?.role === 'host' || ['stable', 'streaming', 'reconnecting'].includes(state.phase)) {
+    if (room?.role === 'host' || ['stable', 'streaming', 'reconnecting'].includes(state.phase) ||
+        (state.phase === 'error' && state.session && state.session === room?.session)) {
       await recordHostLeft(room)
     }
     await rtc({ type: 'disconnect' })
@@ -521,27 +522,36 @@ async function tick(sender) {
   }
 }
 
-async function roomConnection(sender) {
+async function roomStatus(sender) {
   const room = await getRoom()
-  if (sender.frameId !== 0 || !room?.session || room.error || room.tabId !== sender.tab.id ||
-      roomLink(sender.url)?.url !== room.url) return null
+  if (sender.frameId !== 0 || !room || room.error || room.tabId !== sender.tab.id ||
+      roomLink(sender.url)?.url !== room.url) return {}
 
   const { state } = await rtc({ type: 'state' })
-  if (state.session !== room.session) return null
-  if (state.phase === 'stable' || state.phase === 'streaming') return state.phase
-  return null
+  const connected = state.session && state.session === room.session &&
+    (state.phase === 'stable' || state.phase === 'streaming')
+  const diagnosis = state.diagnosis?.running ? null : state.diagnosis?.status
+  return { connection: connected ? state.phase : null, diagnosis }
 }
 
 async function handle(m, sender) {
   if (sender.tab) {
     if (m.type === 'roomTick') {
       void tick(sender).catch(console.warn)
-      return { connection: await roomConnection(sender) }
+      return roomStatus(sender)
     }
     if (m.type === 'finishMediaPermissions') await runSiteOperation(() => finishMediaPermissions(m, sender))
     return {}
   }
   if (sender.url === chrome.runtime.getURL('offscreen.html')) {
+    if (m.type === 'diagnosisPopup') {
+      const { state } = await rtc({ type: 'state' })
+      if (state.diagnosis?.session === m.session && await getRoom()) {
+        // Chrome may decline to open the toolbar popup. The room still shows the diagnostic.
+        await chrome.action.openPopup?.().catch(() => {})
+      }
+      return {}
+    }
     if (m.type === 'remotePointer' && validPointer(m.event)) {
       await applyRemoteClick(m)
       return {}
@@ -612,12 +622,18 @@ async function handle(m, sender) {
     await runSiteOperation(() => openRoom(m.type === 'create' ? 'host' : 'participant', m.url))
   } else if (m.type === 'prepareMedia') {
     await runSiteOperation(async () => {
+      if ((await rtc({ type: 'state' })).state.diagnosis) return
       const { mediaSetupSeen } = await chrome.storage.local.get('mediaSetupSeen')
       if (mediaSetupSeen) return
       const { permissions } = await rtc({ type: 'mediaPermissions' })
       if (Object.values(permissions).some(state => state !== 'granted')) await openMediaPermissions()
       await chrome.storage.local.set({ mediaSetupSeen: true })
     })
+  } else if (m.type === 'diagnose') {
+    const room = await getRoom()
+    if (!room?.session || room.error) throw new Error('Для диагностики оставьте комнату открытой')
+    await rtc({ type: 'diagnose' })
+    checkRoomAt(room, Date.now())
   } else if (m.type === 'toggleDevice') {
     await runSiteOperation(async () => {
       const { permission } = await rtc({ type: 'toggleDevice', kind: m.kind })
